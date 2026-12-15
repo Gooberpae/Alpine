@@ -26,6 +26,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Center, Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
+from textual.message import Message
 from textual.widgets import DirectoryTree, Footer, Input, OptionList, ProgressBar, Select, Static, TextArea
 from textual.widgets.option_list import Option
 
@@ -66,18 +67,29 @@ THEMES = {
         "ice": "#cfe8f5", "snow": "#f4f9fc", "aurora": "#ffffff", "dim": "#6b7c88", "sub": "#9fb2bf",
         "gradient": ["#ffffff", "#f2f7fa", "#e0eaf0", "#cddae3", "#b8c8d4", "#a3b5c3", "#8ea2b2", "#79909f"],
     },
+    "christmas": {
+        "desc": "pine green and candy red, with twinkling lights on the menu",
+        "bg": "#08130d", "panel": "#102418", "deep": "#1d3d28", "hi": "#7a1f26",
+        "ice": "#ff6f6f", "snow": "#fff7ea", "aurora": "#6fe08a", "dim": "#6a8a72", "sub": "#cfe3cf",
+        "gradient": ["#ffffff", "#f1fbf2", "#d2f2d6", "#a8e5b1", "#7ed38c", "#58c06d", "#3fa95a", "#2f9450"],
+        "lights": True,
+    },
 }
+# Colors of the light bulbs, in the order they hang on the string.
+BULBS = ["#ff4b4b", "#ffd84a", "#4be07a", "#55aaff", "#ff7ad6"]
+LIGHTS = False
 ICE = SNOW = AURORA = DIM = SUB = BG = ""
 GRADIENT: list = []
 
 
 def apply_theme(name: str) -> str:
     """Point the color names at a theme. Returns the theme actually applied."""
-    global ICE, SNOW, AURORA, DIM, SUB, BG, GRADIENT
+    global ICE, SNOW, AURORA, DIM, SUB, BG, GRADIENT, LIGHTS
     name = name if name in THEMES else "glacier"
     t = THEMES[name]
     ICE, SNOW, AURORA, DIM, SUB, BG = t["ice"], t["snow"], t["aurora"], t["dim"], t["sub"], t["bg"]
     GRADIENT = t["gradient"]
+    LIGHTS = bool(t.get("lights"))
     return name
 
 
@@ -297,20 +309,26 @@ def banner_cells(k: float = 1, detail: str = "fine") -> list:
     key = (k, detail, BG, ICE, tuple(GRADIENT), tuple(LETTER_COLORS or ()))
     if key in _cell_cache:
         return _cell_cache[key]
-    sx, sy = DETAIL[detail]
     grid, starts = banner_coverage(k, detail)
     rows_sub, height = len(grid), LOGO_SIZE[1] * k
-    bg = _rgb(BG)
-    letter_rgb = [_rgb(c) for c in (LETTER_COLORS or [ICE] * 5)]
+    # the logo and the letters share one gradient, top to bottom
     row_rgb = [_rgb(gradient_at((j + 0.5) / rows_sub * (height - 1), height)) for j in range(rows_sub)]
+    cells = fit_cells(grid, detail, row_rgb)
+    _cell_cache[key] = cells
+    return cells
+
+
+def fit_cells(grid: list, detail: str, row_rgb: list) -> list:
+    """Turn a coverage grid into cells; row_rgb is the shape's color for each sub-pixel row."""
+    sx, sy = DETAIL[detail]
+    bg = _rgb(BG)
     cells = []
-    for r in range(rows_sub // sy):
+    for r in range(len(grid) // sy):
         row = []
         for c in range(len(grid[0]) // sx):
-            letter = sum(1 for st in starts if c >= st) - 1  # -1 is the logo
             covers, targets = [], []
             for j in range(r * sy, r * sy + sy):
-                col = row_rgb[j] if letter < 0 else letter_rgb[letter]
+                col = row_rgb[j]
                 for i in range(c * sx, c * sx + sx):
                     cv = min(1.0, grid[j][i])
                     covers.append(cv)
@@ -327,17 +345,268 @@ def banner_cells(k: float = 1, detail: str = "fine") -> list:
             else:
                 row.append((glyph(detail, mask), _hex(a), _hex(b), ca, cb))
         cells.append(row)
-    _cell_cache[key] = cells
     return cells
 
 
-def pick_scale(width: int, height: int, setting="auto") -> float:
+# A string of lights hung in swags across the screen. The wire is drawn with braille dots, which give a
+# 2 x 4 grid per character, so it can sag between the hooks in a thin, smooth curve; each bulb hangs
+# from the wire on a short stem.
+#          (swag width in columns, rows, hook height, sag, bulb columns); heights in dots (4 per row)
+SWAGS = {False: (18, 4, 1.0, 9.5, (3, 6, 9, 12, 15)),
+         True: (12, 2, 0.5, 3.0, (3, 6, 9))}  # True: the compact menu
+GARLAND_EXTRA = SWAGS[False][1] - 1  # rows the lights add above the logo
+BRAILLE_BITS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))  # [dot row][dot column]
+PIXEL_TOP, PIXEL_BOTTOM = "\u2580", "\u2584"  # half a character cell is about square: one pixel
+
+
+def garland_rows(width: int, compact: bool = False, detail: str = "fine") -> list:
+    """Rows for the menu header. A bulb's third field is ("bulb", n): the menu colors it each frame."""
+    swag, rows, top, sag, bulb_cols = SWAGS[compact]
+    dots = set()
+
+    def wire_y(sub: int) -> int:
+        t = (((sub + 0.5) / 2 - 0.5) % swag) / swag  # hooks at the middle of a column, so swags are symmetric
+        return round(top + sag * 4 * t * (1 - t))
+
+    prev = None
+    for sub in range(2 * width):  # two dot columns per character
+        y = wire_y(sub)
+        lo, hi = (y, y) if prev is None else (min(y, prev + 1), max(y, prev - 1))
+        for d in range(lo, hi + 1):  # fill in any step so the wire never breaks
+            dots.add((sub, d))
+        prev = y
+    bulbs = {}
+    for c in range(width):
+        k = (c % swag)
+        if k not in bulb_cols:
+            continue
+        sub = 2 * c + 1  # the stem hangs from the right-hand dot column, nearest the bulb's middle
+        y = max(d for (x, d) in dots if x == sub)
+        row = y // 4 + 1
+        if row >= rows:
+            continue
+        for d in range(y + 1, 4 * row):  # the stem, down to the bulb's cell
+            dots.add((sub, d))
+        bulbs[(row, c)] = (c // swag) * len(bulb_cols) + bulb_cols.index(k)
+    wire = mix(BG, GRADIENT[-2], 0.9)
+    out = []
+    for r in range(rows):
+        line = []
+        for c in range(width):
+            if (r, c) in bulbs:
+                # a pixel light: the top half of the cell, right where its stem ends
+                line.append((PIXEL_TOP, None, ("bulb", bulbs[(r, c)])))
+                continue
+            bits = 0
+            for dy in range(4):
+                for dx in range(2):
+                    if (2 * c + dx, 4 * r + dy) in dots:
+                        bits |= BRAILLE_BITS[dy][dx]
+            line.append((chr(0x2800 + bits), wire, ("wire",)) if bits else (" ", None, None))
+        out.append(line)
+    return out
+
+
+def bulb_style(n: int, frame: int, animated: bool) -> str:
+    """Each bulb has its own color and its own slow twinkle; with animations off they all stay lit."""
+    color = BULBS[n % len(BULBS)]
+    if not animated:
+        return f"bold {color}"
+    phase = (frame + n * 7 + (n * n) % 11) % 24
+    if phase < 3:  # briefly dims
+        return mix(BG, color, 0.3)
+    if phase < 5:  # and sparkles as it comes back
+        return f"bold {lighten(color, 0.55)}"
+    return f"bold {color}"
+
+
+# The Christmas scene at the bottom of the menu: a snowy ground across the screen, and a tree standing in it
+# with lights and a star. Everything is in the same units as the logo: a column is 1 wide, a row is 2 tall.
+GROUND_ROWS = 4
+TREE_COLS, TREE_ROWS = 21, 15   # at scale 1; on bigger screens the scene is drawn 1.5 or 2 times as big
+SCENE_SCALES = (2, 1.5, 1)
+TREE_GREENS = ("#7fe393", "#1d6e37")  # each layer of branches runs from light at its top to dark at its bottom
+TRUNK = "#7a4a2a"
+STAR = "#ffd84a"
+SNOW_SHADE = "#9fb6c6"   # the snow is a little bluer deeper down
+_scene_cache = {}
+
+
+def _star(cx: float, cy: float, outer: float, inner: float) -> list:
+    return [(cx + (outer if i % 2 == 0 else inner) * math.sin(i * math.pi / 5),
+             cy - (outer if i % 2 == 0 else inner) * math.cos(i * math.pi / 5)) for i in range(10)]
+
+
+def _tier(cx: float, apex: float, base: float, half: float) -> list:
+    """One layer of branches: a triangle with a scalloped bottom edge."""
+    return [(cx, apex), (cx + half, base), (cx + half * 0.55, base - 0.9), (cx, base - 0.35),
+            (cx - half * 0.55, base - 0.9), (cx - half, base)]
+
+
+def tree_size(k: float) -> tuple:
+    """(columns, rows) the tree takes at scale k."""
+    return math.ceil(TREE_COLS * k), math.ceil(TREE_ROWS * k)
+
+
+def ground_rows(k: float) -> int:
+    return round(GROUND_ROWS + 2 * (k - 1))
+
+
+def tree_lift(k: float) -> int:
+    """How many rows the tree stands above the bottom, so the snow comes just up to its lowest branches."""
+    rows, g = tree_size(k)[1], ground_rows(k)
+    return max(0, round((26 * k - 2 * rows + 2 * g - 1.2 * g / GROUND_ROWS) / 2))
+
+
+def tree_shapes(k: float = 1) -> dict:
+    cx = TREE_COLS / 2
+
+    def sc(shapes):
+        return _scaled(shapes, k)
+    tiers = [(4.0, 11.5, 4.8), (8.0, 18.0, 7.4), (12.5, 24.5, 10.4)]
+    return {
+        # the trunk runs well down; the snow covers whatever is below its surface
+        "trunk": sc([("+", [(cx - 1.3, 23.0), (cx + 1.3, 23.0), (cx + 1.3, 40.0), (cx - 1.3, 40.0)])]),
+        "tiers": [(apex * k, base * k, sc([("+", _tier(cx, apex, base, half))])) for apex, base, half in tiers],
+        "star": sc([("+", _star(cx, 2.6, 2.8, 1.15))]),
+    }
+
+
+def ground_shape(width: int, height: float, mound=None, k: float = 1) -> list:
+    """The snow's surface: gentle drifts, rising into a smooth mound under the tree (mound = its center column)."""
+    depth = height / (GROUND_ROWS * 2)  # drifts get taller as the snow gets deeper
+    pts = []
+    x = 0.0
+    while x <= width:
+        y = depth * (3.3 + 1.6 * math.sin(x * 0.07 + 1) + 0.6 * math.sin(x * 0.19 + 2))
+        if mound is not None:
+            w = math.exp(-((x - mound) / (9 * k)) ** 2)
+            y = y * (1 - w) + 1.2 * depth * w
+        pts.append((x, max(0.2, y)))
+        x += 0.5
+    return [("+", pts + [(width, height), (0, height)])]
+
+
+def _mix_rgb(a: tuple, b: tuple, t: float) -> tuple:
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+def build_scene(width: int, ground_bottom: int, tree_at, detail: str, k: float = 1) -> dict:
+    """{screen row: {column: (char, style, base)}} for the ground and tree. tree_at is the tree's top-left
+    (row, column) on screen, or None. base marks the cells that twinkle: ("bulb", n, background) or ("star", cell)."""
+    key = (width, ground_bottom, tree_at, detail, k, BG, SNOW)
+    if key in _scene_cache:
+        return _scene_cache[key]
+    sx, sy = DETAIL[detail]
+    g = ground_rows(k)
+    tcols, trows = tree_size(k)
+    top = ground_bottom - g + 1
+    if tree_at:
+        top = min(top, tree_at[0])
+    rows = ground_bottom - top + 1
+    H, W = rows * sy, width * sx
+    color = [[(0.0, 0.0, 0.0)] * W for _ in range(H)]
+    alpha = [[0.0] * W for _ in range(H)]
+    star_cov = {}
+    tree_full = {}
+
+    def layer(grid, row0, col0, shade, name=None):
+        """Lay a coverage grid over the canvas at sub-pixel (row0, col0); shade(j) is the color of its row j."""
+        for j, line in enumerate(grid):
+            cj = row0 + j
+            if not 0 <= cj < H:
+                continue
+            rgb = shade(j, len(grid))
+            for i, a in enumerate(line):
+                ci = col0 + i
+                if a <= 0 or not 0 <= ci < W:
+                    continue
+                a = min(1.0, a)
+                if name == "ground":  # a crisper edge: soft snow edges just look grey
+                    a = max(0.0, min(1.0, (a - 0.5) * 2.2 + 0.5))
+                    if a <= 0:
+                        continue
+                color[cj][ci] = _mix_rgb(color[cj][ci], rgb, a) if alpha[cj][ci] else rgb
+                alpha[cj][ci] = a + alpha[cj][ci] * (1 - a)
+                if name == "star":
+                    star_cov[(cj // sy, ci // sx)] = True
+                elif name == "tree":
+                    tree_full[(cj, ci)] = a
+
+    mound = None
+    if tree_at:
+        tr, tc = tree_at
+        mound = tc + TREE_COLS * k / 2
+        light, dark = (_rgb(c) for c in TREE_GREENS)
+        shapes = tree_shapes(k)
+        r0, c0 = (tr - top) * sy, tc * sx
+        layer(coverage(shapes["trunk"], tcols, (trows + tree_lift(k)) * 2, sx, sy), r0, c0, lambda j, n: _rgb(TRUNK))
+        for apex, base, tier in reversed(shapes["tiers"]):  # bottom layer first, so each one above overlaps it
+            def green(j, n, apex=apex, base=base):
+                y = (j + 0.5) * 2 / sy  # in tree units
+                return _mix_rgb(light, dark, max(0.0, min(1.0, (y - apex) / (base - apex))) ** 0.8)
+            layer(coverage(tier, tcols, trows * 2, sx, sy), r0, c0, green, "tree")
+        layer(coverage(shapes["star"], tcols, trows * 2, sx, sy), r0, c0, lambda j, n: _rgb(STAR), "star")
+    snow, shade = _rgb(SNOW), _rgb(SNOW_SHADE)
+    ground = coverage(ground_shape(width, g * 2, mound, k), width, g * 2, sx, sy)
+    layer(ground, (rows - g) * sy, 0, lambda j, n: _mix_rgb(snow, shade, 0.45 * j / max(1, n - 1)), "ground")
+
+    bg = _rgb(BG)
+    scene, n_bulb = {}, 1000
+    full = (1 << (sx * sy)) - 1
+    for r in range(rows):
+        line = {}
+        for c in range(width):
+            subs = [(j, i) for j in range(r * sy, r * sy + sy) for i in range(c * sx, c * sx + sx)]
+            covers = [alpha[j][i] for j, i in subs]
+            if max(covers) < 0.03:
+                continue
+            targets = [_mix_rgb(bg, color[j][i], alpha[j][i]) for j, i in subs]
+            mask, a, b, ca, cb = fit_cell(targets, covers)
+            if mask in (0, full):
+                cell = (" ", None, _hex(b if mask == 0 else a), 0.0, cb if mask == 0 else ca)
+            else:
+                cell = (glyph(detail, mask), _hex(a), _hex(b), ca, cb)
+            style = cell_style(cell)
+            base = None
+            if (r, c) in star_cov:
+                base = ("star", cell)
+            elif tree_at and all(tree_full.get(p, 0) > 0.95 for p in subs) and min(covers) > 0.97:
+                lr, lc = r - (tree_at[0] - top), c - tree_at[1]
+                if (lc + 2 * lr) % (4 if k == 1 else 6) == 0 and 3 * k <= lr:  # lights in diagonal strands
+                    base = ("bulb", n_bulb, _hex(targets[0]))
+                    n_bulb += 1
+            if base and base[0] == "bulb":  # a pixel light, in the top or bottom half of the cell by row
+                lr = r - (tree_at[0] - top)
+                ch = PIXEL_TOP if lr % 2 == 0 else PIXEL_BOTTOM
+            else:
+                ch = cell[0]
+            line[c] = (ch, style, base)
+        if line:
+            scene[top + r] = line
+    _scene_cache.clear()  # only the current layout is worth keeping
+    _scene_cache[key] = scene
+    return scene
+
+
+def scene_style(style: str, base, frame: int, animated: bool) -> str:
+    if not base:
+        return style
+    if base[0] == "bulb":
+        return f"{bulb_style(base[1], frame, animated)} on {base[2]}"
+    if base[0] == "star" and animated:
+        glow = 0.5 + 0.5 * math.sin(frame * 0.25)
+        return cell_style(base[1], 0.45 * glow)
+    return style
+
+
+def pick_scale(width: int, height: int, setting="auto", extra: int = 0) -> float:
     """The biggest banner that still leaves room for the whole menu (it needs 25 rows plus the header)."""
     if setting in (1, 1.5, 2):
         return setting
     for k in (2, 1.5, 1):
         bw, rows = banner_dims(k)
-        if height >= rows + 5 + 25 + 2 and width >= bw + 4:
+        if height >= rows + 5 + extra + 25 + 2 and width >= bw + 4:
             return k
     return 1
 
@@ -452,6 +721,7 @@ class SnowArea(Static):
             return
         menu = self.screen
         grid = menu.grid if menu.animated else {}
+        intro = getattr(menu, "intro_pos", None)  # while the logo draws itself in at startup
         band = None
         if menu.animated and menu.frame % SHIMMER_CYCLE < SHIMMER_SWEEP:
             band = (menu.frame % SHIMMER_CYCLE) * 2.2 - 8
@@ -459,14 +729,30 @@ class SnowArea(Static):
         text = Text(no_wrap=True)
         for r in range(h):
             items = {c - x0: v for c, v in grid.get(y0 + r, {}).items() if x0 <= c < x0 + w}
+            for c, (ch, style, base) in getattr(menu, "scene", {}).get(y0 + r, {}).items():
+                if x0 <= c < x0 + w:  # the ground and the tree, in front of the falling snow
+                    items[c - x0] = (ch, scene_style(style, base, menu.frame, menu.animated))
             if r < len(self.rows):
                 row = self.rows[r]
                 left = max(0, (w - len(row)) // 2)
                 is_text = any(ch != " " for ch, _, base in row if base is None) and not any(b for _, _, b in row)
+                if intro is not None and is_text:
+                    row = []  # the words come in after the logo
                 for i, (ch, style, base) in enumerate(row):
                     if left + i >= w:
                         break
-                    if base is not None:
+                    if isinstance(base, tuple) and base[0] == "bulb":
+                        items[left + i] = (ch, bulb_style(base[1], menu.frame, menu.animated))
+                    elif isinstance(base, tuple) and base[0] == "wire":
+                        items[left + i] = (ch, style)
+                    elif base is not None and intro is not None:
+                        edge = intro - (i + 2 * r)
+                        if edge < 0:
+                            continue  # not drawn yet
+                        if edge < 3:  # the bright leading edge
+                            style = cell_style(base, 0.9 * (1 - edge / 3))
+                        items[left + i] = (ch, style)
+                    elif base is not None:
                         if band is not None and abs(i + 2 * r - band) < 4:
                             style = cell_style(base, (4 - abs(i + 2 * r - band)) / 4 * 0.8)
                         items[left + i] = (ch, style)
@@ -522,10 +808,28 @@ def save_model(name: str) -> None:
 
 
 PREFS_FILE = CONFIG_DIR / "prefs.json"
+HISTORY_FILE = CONFIG_DIR / "history.json"  # what you've typed, for the up arrow in the chat box
+HISTORY_KEEP = 300
+
+
+def load_input_history() -> list:
+    try:
+        data = json.loads(HISTORY_FILE.read_text())
+        return [str(x) for x in data][-HISTORY_KEEP:] if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_input_history(items: list) -> None:
+    try:
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        HISTORY_FILE.write_text(json.dumps(items[-HISTORY_KEEP:]))
+    except OSError:
+        pass
 PRESETS_DIR = CONFIG_DIR / "prompts"
 ACTIVE_PROMPT_FILE = CONFIG_DIR / "active_prompt"
 DEFAULT_PREFS = {"theme": "glacier", "show_thinking": False, "coding_model": None,
-                 "markdown": True, "animations": True, "menu_style": "auto", "banner_detail": "fine"}
+                 "markdown": True, "animations": True, "menu_style": "auto", "banner_detail": "fine", "notify": True}
 # Coding mode (c in the menu, F7 in a chat) layers these on top of your normal settings
 # without changing them: the 'coder' prompt, a lower temperature and a bigger context.
 # It never makes the temperature higher or the context smaller than you already set.
@@ -799,6 +1103,61 @@ def soften_breaks(text: str) -> str:
     return "\n".join(out)
 
 
+FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})\s*([^`\s]*)")
+
+
+def _fence_close(line: str, fence: str) -> bool:
+    t = line.strip()
+    return len(t) >= len(fence) and set(t) == {fence[0]}
+
+
+def code_blocks(md: str) -> list:
+    """The fenced code blocks in a reply, in order, as (language, code). An unfinished one counts too."""
+    blocks, cur, fence, lang = [], None, "", ""
+    for line in md.split("\n"):
+        if cur is None:
+            m = FENCE_OPEN.match(line)
+            if m:
+                cur, fence, lang = [], m.group(1), m.group(2)
+        elif _fence_close(line, fence):
+            blocks.append((lang, "\n".join(cur)))
+            cur = None
+        else:
+            cur.append(line)
+    if cur is not None:
+        blocks.append((lang, "\n".join(cur)))
+    return blocks
+
+
+def label_code_blocks(md: str) -> str:
+    """Put a small [1], [2]... label above each code block, so /copy 2 and /save 2 file can name it."""
+    out, n, fence = [], 0, None
+    for line in md.split("\n"):
+        if fence is None:
+            m = FENCE_OPEN.match(line)
+            if m:
+                n += 1
+                fence = m.group(1)
+                out += ["", f"`[{n}] {m.group(2) or 'code'}`"]
+        elif _fence_close(line, fence):
+            fence = None
+        out.append(line)
+    return "\n".join(out)
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def short_time(iso) -> str:
+    """20:41 for today, 'Dec 12 20:41' for older."""
+    try:
+        t = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return ""
+    return t.strftime("%H:%M") if t.date() == datetime.now().date() else t.strftime("%b %d %H:%M")
+
+
 def estimate_tokens(messages: list) -> int:
     return int(sum(len(m.get("content") or "") for m in messages) / 3.5) + 4 * len(messages)
 
@@ -815,7 +1174,8 @@ SLASH = {
     "regen": "regenerate the last reply",
     "edit": "edit and resend your last message",
     "stop": "stop the reply that is being written",
-    "copy": "copy the last reply",
+    "copy": "/copy [n]: copy the last reply, or just its code block n",
+    "save": "/save n file: save code block n of the last reply to a file",
     "export": "export this chat to a text file",
     "think": "show or hide the model's reasoning",
     "code": "turn coding mode on or off",
@@ -823,6 +1183,7 @@ SLASH = {
     "rename": "/rename new title: rename this chat",
     "md": "turn markdown formatting on or off",
     "compare": "/compare [prompt]: compare two models side by side",
+    "notify": "turn desktop notifications for long replies on or off",
 }
 
 
@@ -889,7 +1250,131 @@ def gather_status() -> dict:
         info["installed"] = installed_models()
     except Exception as e:
         info["error"] = str(e)
+    info["gpu_mem"] = gpu_memory()
     return info
+
+
+def gpu_memory():
+    """(used GB, total GB) on the first NVIDIA graphics card, or None if nvidia-smi isn't available."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=3).stdout
+        used, total = (float(x) for x in out.strip().splitlines()[0].split(","))
+        return used / 1024, total / 1024
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def model_arch(name: str):
+    """What Ollama knows about a model's layers, for working out its memory use. None if it doesn't say."""
+    try:
+        info = ollama.show(name)
+    except Exception:
+        return None
+    mi = info.get("modelinfo") or info.get("model_info") or {}
+    arch = mi.get("general.architecture")
+
+    def num(key):
+        v = mi.get(f"{arch}.{key}")
+        if isinstance(v, list):  # some models list a value per layer
+            v = max((x for x in v if isinstance(x, (int, float))), default=None)
+        return v if isinstance(v, (int, float)) and v > 0 else None
+
+    layers, heads, emb = num("block_count"), num("attention.head_count"), num("embedding_length")
+    if not (arch and layers and heads and emb):
+        return None
+    kv = num("attention.head_count_kv") or heads
+    kdim = num("attention.key_length") or emb / heads
+    vdim = num("attention.value_length") or kdim
+    return {"kv_per_token": layers * kv * (kdim + vdim) * 2}  # bytes, at 16-bit
+
+
+def estimate_vram(size_gb: float, num_ctx: int, arch) -> float:
+    """Rough memory a model needs in GB: its weights, the context cache, and some working space."""
+    weights = size_gb * 1e9 / 2 ** 30
+    cache = arch["kv_per_token"] * num_ctx / 2 ** 30 if arch else weights * 0.08 * num_ctx / 4096
+    return weights + cache + 0.5
+
+
+def fit_badge(need: float, total: float, num_ctx: int) -> Text:
+    usable = total - 0.6  # your desktop uses a little of the card too
+    if need <= usable:
+        label, style = "\u25cf fits on your GPU", f"bold {AURORA}"
+    elif need <= usable * 1.5:
+        label, style = "\u25d0 partly on CPU, slower", "bold #ffd27f"
+    else:
+        label, style = "\u25cb mostly on CPU, slow", "bold #ff9f9f"
+    t = Text(label, style=style)
+    t.append(f"   ~{need:.1f} of {total:.1f} GB at {num_ctx // 1024}k context (estimate)", style=DIM)
+    return t
+
+
+def fit_badges(app, models: list) -> dict:
+    """name -> badge Text for each model. Runs in a worker: it asks Ollama about every model."""
+    if app.vram_total is None:
+        mem = gpu_memory()
+        app.vram_total = mem[1] if mem else 0
+    if not app.vram_total:
+        return {}
+    out = {}
+    for m in models:
+        name = m["name"]
+        if name not in app.arch_cache:
+            app.arch_cache[name] = model_arch(name)
+        ctx = app.settings_for(name)["num_ctx"]
+        out[name] = fit_badge(estimate_vram(m["size"], ctx, app.arch_cache[name]), app.vram_total, ctx)
+    return out
+
+
+def desktop_notify(title: str, body: str) -> bool:
+    exe = shutil.which("notify-send")
+    if not exe:
+        return False
+    try:
+        subprocess.Popen([exe, "-a", AI_NAME, "-i", "alpine", title, body[:200]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+SPEED_FILE = CONFIG_DIR / "speed.json"
+SPEED_KEEP = 40
+SPARKS = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
+
+
+def chunk_speed(chunk):
+    n, ns = chunk.get("eval_count"), chunk.get("eval_duration")
+    return (n / (ns / 1e9), n) if n and ns else None
+
+
+def load_speeds() -> dict:
+    try:
+        data = json.loads(SPEED_FILE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def record_speed(model: str, speed) -> None:
+    if not speed:
+        return
+    data = load_speeds()
+    runs = data.setdefault(model, [])
+    runs.append({"t": now_iso(), "tps": round(speed[0], 1), "n": speed[1]})
+    del runs[:-SPEED_KEEP]
+    try:
+        SPEED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SPEED_FILE.write_text(json.dumps(data))
+    except OSError:
+        pass
+
+
+def sparkline(values: list, top: float) -> str:
+    return "".join(SPARKS[min(7, int(v / top * 7.999))] if top else SPARKS[0] for v in values)
 
 
 # (id, hotkey, title, description)
@@ -936,6 +1421,10 @@ class Menu(Screen):
         self.animated = False
         self.timer = None
         self.scale = 1
+        self.intro_pos = None    # how far the startup animation has drawn the logo; None when it's not running
+        self.intro_done = False
+        self.intro_end = 0.0
+        self.scene = {}          # the Christmas ground and tree: {screen row: {column: cell}}
 
     def compose(self) -> ComposeResult:
         yield SnowArea(id="header")
@@ -952,7 +1441,8 @@ class Menu(Screen):
 
     def compact(self) -> bool:
         style = self.app.prefs.get("menu_style", "auto")
-        return style == "compact" or (style == "auto" and self.app.size.height < COMPACT_BELOW)
+        need = COMPACT_BELOW + (GARLAND_EXTRA if LIGHTS else 0)  # the Christmas lights take a few more rows
+        return style == "compact" or (style == "auto" and self.app.size.height < need)
 
     def status_cells(self) -> list:
         mode = "coding" if self.app.coding_mode else "chat"
@@ -970,13 +1460,40 @@ class Menu(Screen):
         def line(*pieces) -> list:
             return [(ch, st, None) for part, st in pieces for ch in part]
         status = self.status_cells()
+        width = self.app.size.width
         if compact:
-            return [[], line(("\u25b2 ", f"bold {GRADIENT[2]}"), (AI_NAME, f"bold {ICE}")), status, []]
-        rows = [[]]
+            top = garland_rows(width, True, self.app.prefs.get("banner_detail", "fine")) if LIGHTS else [[]]
+            return top + [line(("\u25b2 ", f"bold {GRADIENT[2]}"), (AI_NAME, f"bold {ICE}")), status, []]
+        rows = garland_rows(width, False, self.app.prefs.get("banner_detail", "fine")) if LIGHTS else [[]]
         detail = self.app.prefs.get("banner_detail", "fine")
         rows += [[(c[0], cell_style(c), c) if c else (" ", None, None) for c in r]
                  for r in banner_cells(self.scale, detail)]
         return rows + [[], line((TAGLINE, DIM)), [], status]
+
+    def place_scene(self) -> None:
+        """Lay out the snowy ground and the tree (Christmas theme only), using where everything landed on screen."""
+        self.scene = {}
+        try:
+            bed = self.query_one("#bed", SnowArea).region
+            side = self.query_one("#snow-right", SnowArea).region
+        except Exception:
+            return
+        if LIGHTS and bed.height >= ground_rows(1) + 1:
+            bottom = bed.bottom - 1
+            tree, scale = None, 1
+            for k in SCENE_SCALES:  # the biggest tree (and snow) that fits: bigger means more detail
+                if bed.height < ground_rows(k) + 1:
+                    continue
+                cols, rows = tree_size(k)
+                top = bottom + 1 - tree_lift(k) - rows
+                for area in (side, bed):  # beside the menu if there's room, otherwise under it
+                    if area.width >= cols + 4 and top >= area.y:
+                        tree, scale = (top, area.x + (area.width - cols) // 2), k
+                        break
+                if tree:
+                    break
+            self.scene = build_scene(self.size.width, bottom, tree, self.app.prefs.get("banner_detail", "fine"), scale)
+        self.paint_all()
 
     def paint_all(self) -> None:
         for area in self.query(SnowArea):
@@ -986,7 +1503,8 @@ class Menu(Screen):
         """Repaint everything that bakes in colors or depends on the layout."""
         compact = self.compact()
         self.set_class(compact, "compact")
-        self.scale = pick_scale(self.app.size.width, self.app.size.height, self.app.prefs.get("banner_scale", "auto"))
+        self.scale = pick_scale(self.app.size.width, self.app.size.height, self.app.prefs.get("banner_scale", "auto"),
+                                GARLAND_EXTRA if LIGHTS else 0)
         self.app.refresh_css(animate=False)
         rows = self.header_rows(compact)
         header = self.query_one("#header", SnowArea)
@@ -999,6 +1517,7 @@ class Menu(Screen):
         menu.highlighted = keep
         menu.refresh(layout=True)  # an auto-height list otherwise keeps its old height until the next resize
         self.call_after_refresh(menu.refresh, layout=True)
+        self.call_after_refresh(self.place_scene)
         self.paint_all()
 
     def start_animation(self) -> None:
@@ -1021,6 +1540,10 @@ class Menu(Screen):
 
     def step(self) -> None:
         self.frame += 1
+        if self.intro_pos is not None:
+            self.intro_pos += self.intro_end / 13  # about 1.3 seconds
+            if self.intro_pos >= self.intro_end:
+                self.finish_intro()
         self.snow.resize(self.size.width, self.size.height)
         self.snow.step()
         self.grid = self.snow.cells()
@@ -1029,17 +1552,43 @@ class Menu(Screen):
     def on_screen_resume(self) -> None:
         self.refresh_view()
         self.start_animation()
+        if not self.intro_done:
+            self.intro_done = True
+            if self.animated and not self.compact():
+                self.start_intro()
 
     def on_screen_suspend(self) -> None:
+        self.finish_intro()
         self.stop_animation()
+
+    # ---------- startup animation: the logo draws itself in, then the menu fades up ----------
+    def start_intro(self) -> None:
+        width, rows = banner_dims(self.scale)
+        self.intro_end = width + 2 * (rows + 1) + 4
+        self.intro_pos = -2.0
+        self.query_one("#menu").styles.opacity = 0.0
+
+    def finish_intro(self) -> None:
+        if self.intro_pos is None:
+            return
+        self.intro_pos = None
+        menu = self.query_one("#menu")
+        menu.styles.animate("opacity", value=1.0, duration=0.5)
+        self.paint_all()
+
+    def on_key(self, event) -> None:
+        if self.intro_pos is not None:
+            self.finish_intro()  # any key skips it (and still does what it normally does)
 
     def on_resize(self, event) -> None:
         try:
             if (self.compact() != self.has_class("compact") or self.scale != pick_scale(
-                    self.app.size.width, self.app.size.height, self.app.prefs.get("banner_scale", "auto"))):
+                    self.app.size.width, self.app.size.height, self.app.prefs.get("banner_scale", "auto"),
+                    GARLAND_EXTRA if LIGHTS else 0)):
                 self.refresh_view()
             else:
                 self.query_one("#header", SnowArea).set_rows(self.header_rows(self.compact()))  # re-fit the status line
+            self.call_after_refresh(self.place_scene)
             if self.animated:
                 self.snow.resize(self.size.width, self.size.height)
         except Exception:
@@ -1120,14 +1669,36 @@ class ModelPicker(Screen):
         size = f"{m['size']:.1f} GB" if m["size"] else ""
         detail = "  |  ".join(x for x in (m["params"], m["quant"], size) if x)
         t.append(f"\n  {detail}", style=SUB)
+        badge = getattr(self, "fit", {}).get(m["name"])
+        if badge:
+            t.append("\n  ")
+            t.append_text(badge)
         return Option(t, id=m["name"])
 
     def on_mount(self) -> None:
+        self.fit = {}
         picker = self.query_one(OptionList)
         picker.focus()
         for i, m in enumerate(self.models):
             if m["name"] == self.app.model:
                 picker.highlighted = i
+        if self.models:
+            self.load_fit()
+
+    @work(thread=True, exclusive=True, group="fit")
+    def load_fit(self) -> None:
+        fit = fit_badges(self.app, self.models)
+        self.app.call_from_thread(self.show_fit, fit)
+
+    def show_fit(self, fit: dict) -> None:
+        self.fit = fit
+        picker = self.query_one(OptionList)
+        for m in self.models:
+            if m["name"] in fit:
+                try:
+                    picker.replace_option_prompt(m["name"], self.model_option(m).prompt)
+                except Exception:
+                    pass  # the list changed while the estimates were being worked out
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option.id:
@@ -1353,7 +1924,12 @@ class StatusScreen(Screen):
         t.append("installed   ", style=DIM)
         t.append(f"{len(inst)} models  |  {sum(m['size'] for m in inst):.1f} GB on disk\n")
         t.append("using       ", style=DIM)
-        t.append(f"{self.app.model}\n\n", style=f"bold {ICE}")
+        t.append(f"{self.app.model}\n", style=f"bold {ICE}")
+        mem = info.get("gpu_mem")
+        if mem:
+            t.append("gpu memory  ", style=DIM)
+            t.append(f"{mem[0]:.1f} / {mem[1]:.1f} GB in use\n", style="#ffd27f" if mem[0] / mem[1] >= 0.95 else "")
+        t.append("\n")
         t.append("loaded in memory\n", style=f"bold {ICE}")
         if not info["loaded"]:
             t.append("  nothing right now. A model loads when you send a message.\n", style=SUB)
@@ -1371,6 +1947,22 @@ class StatusScreen(Screen):
             if not on_gpu:
                 t.append("  Part of this model is on the CPU, which is much slower. Lower the context\n"
                          "  length in Model Settings, or pick a smaller model.\n", style="#ffd27f")
+        speeds = load_speeds()
+        if speeds:
+            t.append("\nspeed history (tokens per second, oldest to newest)\n", style=f"bold {ICE}")
+            recent = sorted(speeds.items(), key=lambda kv: kv[1][-1]["t"] if kv[1] else "", reverse=True)[:8]
+            top = max((r["tps"] for _, runs in recent for r in runs[-24:]), default=0)
+            width = min(36, max(len(name) for name, _ in recent))
+            for name, runs in recent:
+                vals = [r["tps"] for r in runs[-24:]]
+                if not vals:
+                    continue
+                label = name if len(name) <= width else name[:width - 1] + "\u2026"
+                t.append(f"\n  {label:<{width}}  ", style="bold")
+                t.append(f"{sparkline(vals, top):<24}", style=AURORA)
+                n = len(runs)
+                t.append(f"  last {vals[-1]:.1f}   avg {sum(vals) / len(vals):.1f}   ({n} repl{'y' if n == 1 else 'ies'})", style=SUB)
+            t.append("\n")
         if info["error"]:
             t.append(f"\n{info['error']}\n", style=DIM)
         try:
@@ -1424,6 +2016,10 @@ class ThemePicker(Screen):
             t.append("\n  ")
             for key in ("deep", "hi", "ice", "aurora", "snow"):
                 t.append("\u2588\u2588\u2588 ", style=th[key])
+            if th.get("lights"):
+                for c in BULBS:
+                    t.append(PIXEL_TOP, style=c)
+                t.append(" ")
             t.append(f" {th['desc']}", style=SUB)
             picker.add_option(Option(t, id=name))
         picker.highlighted = keep
@@ -1434,7 +2030,7 @@ class ThemePicker(Screen):
         self.notify(f"Theme: {event.option.id}")
 
 
-def describe_model(m: dict, active: bool, coding: bool = False) -> Option:
+def describe_model(m: dict, active: bool, coding: bool = False, badge=None) -> Option:
     t = Text()
     t.append("\n  ")
     t.append(m["name"], style="bold")
@@ -1444,6 +2040,9 @@ def describe_model(m: dict, active: bool, coding: bool = False) -> Option:
         t.append("   \u25c6 CODING MODEL", style=f"bold {ICE}")
     size = f"{m['size']:.1f} GB" if m["size"] else ""
     t.append("\n  " + "  |  ".join(x for x in (m["params"], m["quant"], size) if x), style=SUB)
+    if badge:
+        t.append("\n  ")
+        t.append_text(badge)
     return Option(t, id=m["name"])
 
 
@@ -1470,11 +2069,29 @@ class ModelManager(Screen):
 
     def on_mount(self) -> None:
         self.pending_delete = None
+        self.fit = {}
         self.reload()
         self.query_one("#models").focus()
 
     def on_screen_resume(self) -> None:
         self.reload()
+
+    @work(thread=True, exclusive=True, group="fit")
+    def load_fit(self, models: list) -> None:
+        fit = fit_badges(self.app, models)
+        self.app.call_from_thread(self.show_fit, fit)
+
+    def show_fit(self, fit: dict) -> None:
+        self.fit = fit
+        picker = self.query_one("#models", OptionList)
+        for m in self.models:
+            if m["name"] in fit:
+                try:
+                    picker.replace_option_prompt(m["name"], describe_model(
+                        m, m["name"] == self.app.model, m["name"] == self.app.prefs.get("coding_model"),
+                        fit[m["name"]]).prompt)
+                except Exception:
+                    pass  # the list changed while the estimates were being worked out
 
     def reload(self) -> None:
         picker = self.query_one("#models", OptionList)
@@ -1489,8 +2106,10 @@ class ModelManager(Screen):
             picker.add_option(Option("\n  no models installed. Press n to download one.\n", disabled=True))
             return
         for m in self.models:
-            picker.add_option(describe_model(m, m["name"] == self.app.model, m["name"] == self.app.prefs.get("coding_model")))
+            picker.add_option(describe_model(m, m["name"] == self.app.model, m["name"] == self.app.prefs.get("coding_model"),
+                                             getattr(self, "fit", {}).get(m["name"])))
         picker.highlighted = min(keep, len(self.models) - 1)
+        self.load_fit(list(self.models))
         target = self.app.just_pulled
         if target:
             self.app.just_pulled = None
@@ -1787,13 +2406,18 @@ HELP_TIPS = {
             "c turns coding mode on or off, a turns the animations on or off, v switches the menu between "
             "full and compact.\nEverything ALPINE remembers lives in ~/.config/alpine/.",
     "Chat": "Commands you can type in the message box:\n" + _slash_help() + "\n\n"
+            "Enter sends. Shift+Enter, Alt+Enter or Ctrl+J start a new line (some terminals only pass on "
+            "Alt+Enter and Ctrl+J). Up on the first line brings back what you sent before, Down goes forward.\n"
+            "Code blocks in replies are numbered: /copy 2 copies the second one, /save 2 app.py saves it.\n"
+            "Ctrl+B opens your saved chats on the left.\n"
             "Esc stops a reply that is being written; Esc again goes back to the menu.\n"
             "Dropping a file onto the terminal pastes its path, and /attach then adds it.",
     "ChatList": "/ filters chats by title or content (Esc clears the filter). r renames the highlighted chat.",
     "SettingsEditor": "Ctrl+T switches between settings every model shares and settings for just the current "
                       "model. A model's own settings are used instead of the shared ones.",
     "ModelManager": "c marks the highlighted model as your coding model, used when coding mode is on.",
-    "StatusScreen": "u unloads models from memory to free your VRAM.",
+    "StatusScreen": "u unloads models from memory to free your VRAM. The speed history is how fast each model "
+                    "wrote its recent replies on your machine.",
     "CompareScreen": "Pick two models, type one prompt and press enter. They run one after the other, "
                      "so each gets your whole graphics card.",
 }
@@ -2255,6 +2879,7 @@ class CompareScreen(Screen):
         self.running = True
         self.stop_event = threading.Event()
         self.last_prompt = prompt
+        self.t0 = time.monotonic()
         self.waiting = {}
         self.started = set()
         self.finished = {}
@@ -2316,7 +2941,7 @@ class CompareScreen(Screen):
         if system:
             msgs.append({"role": "system", "content": system})
         msgs.append({"role": "user", "content": prompt})
-        raw, stats, error, last_ui, t0 = "", None, None, 0.0, time.monotonic()
+        raw, stats, error, last_ui, t0, speed = "", None, None, 0.0, time.monotonic(), None
         try:
             for chunk in ollama.chat(model=model, messages=msgs, stream=True, options=self.app.settings_for(model)):
                 if stop.is_set() or rid != self.run_id:
@@ -2327,9 +2952,10 @@ class CompareScreen(Screen):
                     last_ui = now
                     self.app.call_from_thread(self.show, side, split_thinking(raw)[0], None, rid, None, False)
                 if chunk.get("done"):
-                    stats = reply_stats(chunk)
+                    stats, speed = reply_stats(chunk), chunk_speed(chunk)
         except Exception as e:
             error = str(e)
+        record_speed(model, speed)
         stats = stats or f"{time.monotonic() - t0:.1f}s"
         self.app.call_from_thread(self.show, side, split_thinking(raw)[0], stats, rid, error, True)
 
@@ -2363,7 +2989,86 @@ class CompareScreen(Screen):
         self.end_run()
         speeds = [f"{s.upper()}: {(self.finished.get(s) or '').split('|')[0].strip() or 'no reply'}" for s in "ab"]
         self.notify("Done.   " + "   ".join(speeds))
+        took = time.monotonic() - self.t0
+        if self.app.should_notify(took):
+            desktop_notify(f"{AI_NAME} comparison finished ({took:.0f}s)", "   ".join(speeds))
         self.query_one("#cmp-prompt", Input).focus()
+
+
+class PromptBox(TextArea, inherit_bindings=False):
+    """The chat's message box. Enter sends; Shift+Enter, Alt+Enter or Ctrl+J start a new line, and the box
+    grows as you type. Up on the first line (and Down on the last) step through what you sent before."""
+
+    # The editor's own F6 and F7 would hide the chat's F6 (clear attachments) and F7 (coding mode).
+    BINDINGS = [b for b in TextArea.BINDINGS if b.key not in ("f6", "f7")]
+    NEWLINE_KEYS = ("shift+enter", "alt+enter", "ctrl+j", "newline")
+
+    class Submitted(Message):
+        def __init__(self, box: "PromptBox", value: str) -> None:
+            super().__init__()
+            self.input, self.value = box, value
+
+        @property
+        def control(self) -> "PromptBox":
+            return self.input
+
+    def __init__(self, past: list, **kw) -> None:
+        super().__init__(soft_wrap=True, show_line_numbers=False, highlight_cursor_line=False,
+                         tab_behavior="focus", **kw)
+        self.past = past   # shared list of sent messages, oldest first
+        self.hpos = None   # where we are in it while browsing; None when writing something new
+        self.draft = ""
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, text: str) -> None:
+        self.text = text
+        self.move_cursor(self.document.end)
+
+    async def _on_key(self, event) -> None:
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Submitted(self, self.text))
+            return
+        if event.key in self.NEWLINE_KEYS:
+            event.stop()
+            event.prevent_default()
+            start, end = self.selection
+            self._replace_via_keyboard("\n", start, end)
+            return
+        await super()._on_key(event)
+
+    def action_cursor_up(self, select: bool = False) -> None:
+        if not select and self.cursor_at_first_line and self.past:
+            self.recall(-1)
+        else:
+            super().action_cursor_up(select)
+
+    def action_cursor_down(self, select: bool = False) -> None:
+        if not select and self.cursor_at_last_line and self.hpos is not None:
+            self.recall(1)
+        else:
+            super().action_cursor_down(select)
+
+    def recall(self, step: int) -> None:
+        if self.hpos is None:
+            self.draft, self.hpos = self.text, len(self.past)
+        self.hpos = max(0, min(len(self.past), self.hpos + step))
+        if self.hpos == len(self.past):  # walked back past the newest: your unsent text again
+            self.value, self.hpos = self.draft, None
+        else:
+            self.value = self.past[self.hpos]
+
+    def remember(self, text: str) -> None:
+        self.hpos = None
+        if text and (not self.past or self.past[-1] != text):
+            self.past.append(text)
+            del self.past[:-HISTORY_KEEP]
+            save_input_history(self.past)
 
 
 class Chat(Screen):
@@ -2372,6 +3077,7 @@ class Chat(Screen):
         Binding("ctrl+l", "clear", "New chat"),
         Binding("ctrl+r", "regen", "Regenerate"),
         Binding("ctrl+o", "models", "Models"),
+        Binding("ctrl+b", "sidebar", "Chats"),
         Binding("f5", "attach", "Attach"),
         Binding("f7", "coding", "Code mode"),
         Binding("f8", "review", "Edit"),
@@ -2409,12 +3115,19 @@ class Chat(Screen):
         self.gen_timer = None
         self.ctx_reported = 0
         self.ctx_warned = False
+        self.cursor_on = True    # the blinking cursor at the end of a reply that is being written
+        self.sidebar_chats = {}
+        self.gpu = (None, None)  # (graphics memory used/total, share of this model on the GPU)
 
     def compose(self) -> ComposeResult:
         yield Static(self.title_text(), classes="titlebar", id="chat-title")
-        yield VerticalScroll(id="log")
-        yield Static("", id="attach-bar")
-        yield Input(placeholder="\u203a type a message and press enter   (f5 attaches a file, f1 shows every shortcut)", id="prompt")
+        with Horizontal(id="chat-body"):
+            yield OptionList(id="sidebar")
+            with Vertical(id="chat-main"):
+                yield VerticalScroll(id="log")
+                yield Static("", id="attach-bar")
+                yield PromptBox(self.app.input_history, id="prompt", placeholder=(
+                    "\u203a message   (enter sends, shift+enter or alt+enter adds a line, \u2191 earlier messages, f1 help)"))
         yield Footer()
 
     def on_mount(self) -> None:
@@ -2422,9 +3135,9 @@ class Chat(Screen):
             widgets = []
             for m in self.history:
                 if m["role"] == "user":
-                    w = Static(self.render_user(m), classes="msg")
+                    w = Static(self.render_user(m), classes="msg user")
                 elif m["role"] == "assistant":
-                    w = Static(self.render_reply(m["content"], "", None, True), classes="msg")
+                    w = self.new_reply_widget((m.get("model"), m.get("ts")), m["content"], "", None, True)
                 else:
                     continue
                 self.rows.append((m["role"], w))
@@ -2435,7 +3148,24 @@ class Chat(Screen):
                 self.call_after_refresh(log.scroll_end, animate=False)
         else:
             self.history = self.fresh_history()
-        self.query_one("#prompt", Input).focus()
+        self.query_one("#prompt", PromptBox).focus()
+        self.refresh_title()
+        self.poll_gpu()
+        self.set_interval(3, self.poll_gpu)
+
+    @work(thread=True, exclusive=True, group="gpu")
+    def poll_gpu(self) -> None:
+        mem, share, model = gpu_memory(), None, self.app.model
+        try:
+            for m in ollama.ps()["models"]:
+                if (m.get("model") or m.get("name")) == model and m.get("size"):
+                    share = (m.get("size_vram") or 0) / m["size"]
+        except Exception:
+            pass
+        self.app.call_from_thread(self.set_gpu, mem, share)
+
+    def set_gpu(self, mem, share) -> None:
+        self.gpu = (mem, share)
         self.refresh_title()
 
     def on_screen_resume(self) -> None:
@@ -2454,6 +3184,14 @@ class Chat(Screen):
         pct = used / limit if limit else 0
         style = "#ff9f9f" if pct >= 0.95 else "#ffd27f" if pct >= 0.8 else SUB
         t.append(f"   ctx {used:,} / {limit:,}", style=style)
+        mem, share = getattr(self, "gpu", (None, None))
+        if mem:
+            u, total = mem
+            t.append(f"   gpu {u:.1f} / {total:.1f} GB", style="#ffd27f" if total and u / total >= 0.95 else SUB)
+        if share is not None and share < 0.995:
+            t.append(f"   {share * 100:.0f}% on GPU, rest on CPU (slower)", style="bold #ffd27f")
+        elif share is not None and not mem:
+            t.append("   100% on GPU", style=SUB)
         return t
 
     def refresh_title(self) -> None:
@@ -2495,10 +3233,64 @@ class Chat(Screen):
         self.refresh_title()
 
     def action_escape(self) -> None:
-        if self.generating:
+        if self.query_one("#sidebar").has_class("open"):
+            self.close_sidebar()
+        elif self.generating:
             self.action_stop()
         else:
             self.app.pop_screen()
+
+    # ---------- saved chats sidebar (ctrl+b) ----------
+    def action_sidebar(self) -> None:
+        bar = self.query_one("#sidebar", OptionList)
+        if bar.has_class("open"):
+            self.close_sidebar()
+            return
+        self.save_chat()
+        chats = list_chats()
+        self.sidebar_chats = {c["id"]: c for c in chats if c.get("id")}
+        bar.clear_options()
+        bar.add_option(Option(Text("+ new chat", style=f"bold {AURORA}"), id="__new__"))
+        here = 0
+        for i, c in enumerate(chats):
+            if not c.get("id"):
+                continue
+            current = c["id"] == self.chat_id
+            title = c.get("title") or "chat"
+            title = title if len(title) <= 26 else title[:25] + "\u2026"
+            t = Text(("\u25cf " if current else "  ") + title, style=f"bold {AURORA}" if current else "bold")
+            t.append(f"\n  {short_time(c.get('updated'))}", style=DIM)
+            bar.add_option(Option(t, id=c["id"]))
+            if current:
+                here = bar.option_count - 1
+        bar.add_class("open")
+        bar.highlighted = here
+        bar.focus()
+
+    def close_sidebar(self) -> None:
+        self.query_one("#sidebar").remove_class("open")
+        self.query_one("#prompt", PromptBox).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id != "sidebar":
+            return
+        event.stop()
+        cid = event.option.id
+        if cid == self.chat_id:
+            self.close_sidebar()
+            return
+        if self.generating:
+            self.notify("Still replying. Press Esc to stop it first.")
+            return
+        if cid == "__new__":
+            self.close_sidebar()
+            self.save_chat()
+            self.action_clear()
+            return
+        data = self.sidebar_chats.get(cid)
+        if data:
+            self.save_chat()
+            self.app.switch_screen(Chat(data))
 
     def action_models(self) -> None:
         self.app.push_screen(ModelPicker())
@@ -2540,15 +3332,32 @@ class Chat(Screen):
             self.notify(f"Could not export: {e}", severity="error")
 
     # ---------- rendering ----------
-    def render_reply(self, answer: str, thought: str, stats, done: bool, note=None, wait=None) -> Group:
-        parts = [Text(f"{AI_NAME.lower()} \u203a", style=f"bold {AURORA}")]
+    def new_reply_widget(self, meta: tuple, *args, **kw) -> Static:
+        """A reply in the log. meta = (model, time) for its header line."""
+        w = Static("", classes="msg assistant")
+        w.meta = meta
+        w.update(self.render_reply(*args, meta=meta, **kw))
+        return w
+
+    def update_reply(self, widget: Static, *args, **kw) -> None:
+        widget.update(self.render_reply(*args, meta=getattr(widget, "meta", None), **kw))
+
+    def render_reply(self, answer: str, thought: str, stats, done: bool, note=None, wait=None,
+                     meta=None, cursor: bool = False) -> Group:
+        head = Text(AI_NAME.lower(), style=f"bold {AURORA}")
+        model, when = meta or (None, None)
+        for bit in (model, short_time(when)):
+            if bit:
+                head.append(f"  \u00b7  {bit}", style=DIM)
+        parts = [head]
         if thought and self.app.show_thinking:
             parts.append(Text(thought, style=f"italic {DIM}"))
         if answer:
+            shown = answer + (" \u258d" if cursor else "")
             if self.app.prefs.get("markdown", True):
-                parts.append(Markdown(soften_breaks(answer), code_theme=CODE_THEME, style=SNOW))
+                parts.append(Markdown(soften_breaks(label_code_blocks(shown)), code_theme=CODE_THEME, style=SNOW))
             else:
-                parts.append(Text(answer, style=SNOW))
+                parts.append(Text(shown, style=SNOW))
         elif not done:
             if wait is None:
                 parts.append(Text("\u2026", style=f"italic {DIM}"))
@@ -2568,16 +3377,38 @@ class Chat(Screen):
     def render_user(self, m: dict) -> Text:
         typed, names = parse_attachments(m["content"])
         t = Text()
-        t.append("you \u203a ", style=f"bold {ICE}")
-        t.append(typed, style=SNOW)
+        t.append("you", style=f"bold {ICE}")
+        if m.get("ts"):
+            t.append(f"  \u00b7  {short_time(m['ts'])}", style=DIM)
+        t.append("\n" + typed, style=SNOW)
         for n in names:
             t.append(f"\n[+] {n}", style=SUB)
         for p in m.get("images", []):
             t.append(f"\n[+] {Path(p).name} (image)", style=SUB)
         return t
 
-    def action_copy(self) -> None:
-        last = next((m["content"] for m in reversed(self.history) if m["role"] == "assistant"), None)
+    def last_reply(self):
+        return next((m["content"] for m in reversed(self.history) if m["role"] == "assistant"), None)
+
+    def pick_block(self, arg: str):
+        """Code block number arg of the last reply, or None (after saying why)."""
+        last = self.last_reply()
+        if not last:
+            self.notify("There's no reply yet.")
+            return None
+        blocks = code_blocks(last)
+        if not blocks:
+            self.notify("The last reply has no code blocks.")
+            return None
+        n = int(arg)
+        if not 1 <= n <= len(blocks):
+            self.notify(f"The last reply has {len(blocks)} code block{'s' if len(blocks) != 1 else ''}: "
+                        f"use 1 to {len(blocks)}.", severity="warning")
+            return None
+        return blocks[n - 1][1]
+
+    def action_copy(self, text: str = None, what: str = "the last reply") -> None:
+        last = text if text is not None else self.last_reply()
         if not last:
             self.notify("There's no reply to copy yet.")
             return
@@ -2585,7 +3416,7 @@ class Chat(Screen):
         if how == "terminal":
             self.notify("Copied through your terminal. If pasting doesn't work, install wl-clipboard (sudo pacman -S wl-clipboard).")
         else:
-            self.notify("Copied the last reply.")
+            self.notify(f"Copied {what}.")
 
     def action_thinking(self) -> None:
         self.app.show_thinking = not self.app.show_thinking
@@ -2615,7 +3446,7 @@ class Chat(Screen):
                 self.app.prefs["last_dir"] = str(p if p.is_dir() else p.parent)
                 save_prefs(self.app.prefs)
             self.attach(path)
-        self.query_one("#prompt", Input).focus()
+        self.query_one("#prompt", PromptBox).focus()
 
     def action_unattach(self) -> None:
         if self.attachments:
@@ -2669,7 +3500,7 @@ class Chat(Screen):
         vision = self.app.model_has_vision() if any("images" in m for m in self.history) else False
         out = []
         for m in self.history:
-            m = {k: v for k, v in m.items() if k != "files"}
+            m = {k: v for k, v in m.items() if k not in ("files", "ts", "model")}  # ALPINE's own notes
             if "images" in m:
                 keep = [p for p in m["images"] if vision and Path(p).exists()]
                 m.pop("images")
@@ -2692,7 +3523,7 @@ class Chat(Screen):
 
     def review_next(self) -> None:
         if not self.pending_edits:
-            self.query_one("#prompt", Input).focus()
+            self.query_one("#prompt", PromptBox).focus()
             return
         name = next(iter(self.pending_edits))
         new = self.pending_edits.pop(name)
@@ -2729,8 +3560,9 @@ class Chat(Screen):
         self.notify(f"Restored {a['name']} from its backup.")
 
     # ---------- sending, streaming, stopping ----------
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
+    async def on_prompt_box_submitted(self, event: PromptBox.Submitted) -> None:
         text = event.value.strip()
+        event.input.remember(text)
         m = re.match(r"^/([a-z]+)(?:\s+(.*))?$", text, re.S)
         if m:  # a path like /home/me/x doesn't match, so it is sent as a normal message
             if m.group(1) in SLASH:
@@ -2748,7 +3580,7 @@ class Chat(Screen):
         files = [a for a in self.attachments if a["kind"] == "file"]
         images = [a["path"] for a in self.attachments if a["kind"] == "image"]
         blocks = "".join(f"--- attached file: {a['name']} ---\n{a['text']}\n--- end of {a['name']} ---\n\n" for a in files)
-        msg = {"role": "user", "content": blocks + (text or "Take a look at what I attached.")}
+        msg = {"role": "user", "content": blocks + (text or "Take a look at what I attached."), "ts": now_iso()}
         if images:
             msg["images"] = images
         if files:
@@ -2759,8 +3591,8 @@ class Chat(Screen):
         self.attachments = []
         self.refresh_attachments()
         log = self.query_one("#log", VerticalScroll)
-        user_w = Static(self.render_user(msg), classes="msg")
-        reply = Static(self.render_reply("", "", None, False, wait=0.0), classes="msg")
+        user_w = Static(self.render_user(msg), classes="msg user")
+        reply = self.new_reply_widget((self.app.model, now_iso()), "", "", None, False, wait=0.0)
         self.history.append(msg)
         self.rows += [("user", user_w), ("assistant", reply)]
         await log.mount(user_w, reply)
@@ -2772,7 +3604,7 @@ class Chat(Screen):
         self.generating = True
         self.stop_event = threading.Event()
         self.gen_widget, self.gen_start = widget, time.monotonic()
-        self.gen_thought, self.answer_started = "", False
+        self.gen_thought, self.answer_started, self.cursor_on = "", False, True
         self.partial_answer = self.partial_thought = ""
         self.gen_timer = self.set_interval(0.1, self.tick)
         self.refresh_title()
@@ -2787,10 +3619,17 @@ class Chat(Screen):
         self.refresh_title()
 
     def tick(self) -> None:
-        """Animates the 'waiting' line until the first words of the answer arrive."""
-        if self.generating and not self.answer_started and self.gen_widget is not None:
-            wait = time.monotonic() - self.gen_start
-            self.gen_widget.update(self.render_reply("", self.gen_thought, None, False, wait=wait))
+        """Animates the 'waiting' line until the answer starts, then blinks the cursor at its end."""
+        if not self.generating or self.gen_widget is None:
+            return
+        elapsed = time.monotonic() - self.gen_start
+        if not self.answer_started:
+            self.update_reply(self.gen_widget, "", self.gen_thought, None, False, wait=elapsed)
+            return
+        on = int(elapsed * 2) % 2 == 0
+        if on != self.cursor_on:
+            self.cursor_on = on
+            self.update_reply(self.gen_widget, self.partial_answer, self.partial_thought, None, False, cursor=on)
 
     def action_stop(self) -> None:
         if not self.generating:
@@ -2799,16 +3638,16 @@ class Chat(Screen):
         self.stop_event.set()
         answer, thought, widget = self.partial_answer, self.partial_thought, self.gen_widget
         if answer:
-            self.history.append({"role": "assistant", "content": answer})
+            self.history.append(self.assistant_message(answer, widget))
             self.save_chat()
         if widget is not None:
-            widget.update(self.render_reply(answer, thought, None, True, note="[stopped]"))
+            self.update_reply(widget, answer, thought, None, True, note="[stopped]")
         self.end_generation()
 
     @work(thread=True, exclusive=True)
     def stream_reply(self, widget: Static, gid: int) -> None:
         raw = thought = ""
-        stats = error = None
+        stats = error = speed = None
         reported = 0
         last_ui = 0.0
         try:
@@ -2825,24 +3664,26 @@ class Chat(Screen):
                     answer, inline = split_thinking(raw)
                     self.app.call_from_thread(self.show_reply, widget, answer, (thought + "\n" + inline).strip(), gid)
                 if chunk.get("done"):
-                    stats = reply_stats(chunk)
+                    stats, speed = reply_stats(chunk), chunk_speed(chunk)
                     reported = (chunk.get("prompt_eval_count") or 0) + (chunk.get("eval_count") or 0)
         except Exception as e:
             error = str(e)
         if gid == self.gen_id:
-            self.app.call_from_thread(self.finish_reply, gid, widget, raw, thought, stats, error, reported)
+            self.app.call_from_thread(self.finish_reply, gid, widget, raw, thought, stats, error, reported, speed)
 
     def show_reply(self, widget: Static, answer: str, thought: str, gid: int) -> None:
         if gid != self.gen_id:
             return
         self.partial_answer, self.partial_thought, self.gen_thought = answer, thought, thought
         self.answer_started = bool(answer)
-        widget.update(self.render_reply(answer, thought, None, False))
+        self.update_reply(widget, answer, thought, None, False, cursor=self.cursor_on)
         self.query_one("#log").scroll_end(animate=False)
 
-    def finish_reply(self, gid: int, widget: Static, raw: str, thought: str, stats, error, reported: int) -> None:
+    def finish_reply(self, gid: int, widget: Static, raw: str, thought: str, stats, error, reported: int,
+                     speed=None) -> None:
         if gid != self.gen_id:
             return
+        took = time.monotonic() - self.gen_start
         answer, inline = split_thinking(raw)
         thinking = (thought + "\n" + inline).strip()
         if error and not answer:
@@ -2864,22 +3705,29 @@ class Chat(Screen):
         if edits:
             self.pending_edits.update(edits)
             note = "[+] edit ready for " + ", ".join(edits) + "   (f8 to review)"
-        widget.update(self.render_reply(shown, thinking, stats, True, note))
+        self.update_reply(widget, shown, thinking, stats, True, note)
         if answer:
-            self.history.append({"role": "assistant", "content": answer})  # reasoning is not kept in the history
+            self.history.append(self.assistant_message(answer, widget))  # reasoning is not kept in the history
             self.save_chat()
+            record_speed((getattr(widget, "meta", None) or (self.app.model,))[0] or self.app.model, speed)
+            if self.app.should_notify(took):
+                first = next((ln.strip() for ln in answer.splitlines() if ln.strip()), "")
+                desktop_notify(f"{AI_NAME} replied ({took:.0f}s)", first)
         self.ctx_reported = reported
         self.end_generation()
         self.check_context()
         self.query_one("#log").scroll_end(animate=False)
 
+    def assistant_message(self, answer: str, widget) -> dict:
+        model, when = getattr(widget, "meta", None) or (self.app.model, now_iso())
+        return {"role": "assistant", "content": answer, "ts": when, "model": model}
+
     # ---------- regenerate, edit last message ----------
     def restore_message(self, msg: dict) -> None:
         """Put a sent message (text and attachments) back in the box so it can be changed and resent."""
         typed, _ = parse_attachments(msg["content"])
-        box = self.query_one("#prompt", Input)
+        box = self.query_one("#prompt", PromptBox)
         box.value = typed
-        box.cursor_position = len(typed)
         box.focus()
         self.attachments = []
         for f in msg.get("files", []):
@@ -2903,7 +3751,7 @@ class Chat(Screen):
             return
         self.pending_edits.clear()
         self.ctx_reported = 0
-        reply = Static(self.render_reply("", "", None, False, wait=0.0), classes="msg")
+        reply = self.new_reply_widget((self.app.model, now_iso()), "", "", None, False, wait=0.0)
         self.rows.append(("assistant", reply))
         log = self.query_one("#log", VerticalScroll)
         log.mount(reply)
@@ -2954,7 +3802,48 @@ class Chat(Screen):
         self.action_edit_last()
 
     def cmd_copy(self, arg: str) -> None:
-        self.action_copy()
+        if not arg:
+            self.action_copy()
+        elif arg.isdigit():
+            code = self.pick_block(arg)
+            if code is not None:
+                self.action_copy(code, f"code block {arg} ({len(code.splitlines())} lines)")
+        else:
+            self.notify("Use /copy for the whole reply, or /copy 2 for its second code block.")
+
+    def cmd_save(self, arg: str) -> None:
+        m = re.match(r"^(\d+)\s+(.+)$", arg)
+        if not m:
+            last = self.last_reply()
+            if last and arg and not arg.isdigit() and len(code_blocks(last)) == 1:
+                m = re.match(r"^(\d+)\s+(.+)$", "1 " + arg)  # only one block: the number can be left out
+            else:
+                self.notify("Use: /save 2 script.py   (saves code block 2 of the last reply)")
+                return
+        code = self.pick_block(m.group(1))
+        if code is None:
+            return
+        path = clean_path(m.group(2))
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        if path.is_dir():
+            self.notify(f"{path} is a folder. Add a file name.", severity="error")
+            return
+        if not path.parent.is_dir():
+            self.notify(f"The folder {path.parent} doesn't exist.", severity="error")
+            return
+        note = ""
+        try:
+            if path.exists():
+                BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                backup = BACKUP_DIR / f"{path.name}.{datetime.now().strftime('%Y%m%d-%H%M%S')}.bak"
+                shutil.copy2(path, backup)
+                note = f" The old file was backed up to {backup}."
+            path.write_text(code + ("" if code.endswith("\n") else "\n"), encoding="utf-8")
+        except OSError as e:
+            self.notify(f"Could not save: {e}", severity="error")
+            return
+        self.notify(f"Saved code block {m.group(1)} to {path}.{note}", timeout=8)
 
     def cmd_export(self, arg: str) -> None:
         self.action_export()
@@ -2981,6 +3870,17 @@ class Chat(Screen):
         self.title = arg[:80]
         self.save_chat()
         self.notify(f"Renamed to '{self.title}'.")
+
+    def cmd_notify(self, arg: str) -> None:
+        on = not self.app.prefs.get("notify", True)
+        self.app.prefs["notify"] = on
+        save_prefs(self.app.prefs)
+        if on and not shutil.which("notify-send"):
+            self.notify("Notifications are on, but notify-send isn't installed: sudo pacman -S libnotify",
+                        severity="warning", timeout=8)
+        else:
+            self.notify("You'll get a desktop notification when a long reply finishes while you're in another window."
+                        if on else "Desktop notifications are off.")
 
     def cmd_md(self, arg: str) -> None:
         self.app.prefs["markdown"] = not self.app.prefs.get("markdown", True)
@@ -3125,7 +4025,16 @@ class AlpineApp(App):
     #picker-hint { width: auto; color: $a-sub; margin-top: 1; }
     .titlebar { background: $a-deep; color: $a-ice; text-style: bold; padding: 0 1; height: 1; width: 100%; dock: top; }
     #log { width: 100%; padding: 1 2; }
-    .msg { margin-bottom: 1; width: 100%; }
+    .msg { margin-bottom: 1; width: 100%; padding: 0 0 0 1; }
+    .msg.user { border-left: thick $a-ice; }
+    .msg.assistant { border-left: thick $a-aurora; }
+    #prompt { height: auto; min-height: 3; max-height: 12; background: $a-panel; border: tall $a-deep; color: $a-snow; padding: 0 1; }
+    #prompt:focus { border: tall $a-ice; }
+    #prompt > .text-area--placeholder { color: $a-dim; }
+    #chat-body { width: 100%; height: 1fr; }
+    #chat-main { width: 1fr; height: 100%; }
+    #sidebar { display: none; width: 34; height: 100%; margin: 0; }
+    #sidebar.open { display: block; }
     Input { width: 100%; background: $a-panel; border: tall $a-deep; color: $a-snow; }
     Input:focus { border: tall $a-ice; }
     Footer { background: $a-panel; }
@@ -3145,6 +4054,24 @@ class AlpineApp(App):
         self.vision_cache = {}
         self.coding_mode = False   # always starts off
         self.coding_swap = None    # (model before, coding model) when mode switched the model
+        self.input_history = load_input_history()
+        self.vram_total = None     # GB on the graphics card, found the first time it's needed
+        self.arch_cache = {}
+        self.focus_known = False   # becomes True once the terminal tells us when it gains or loses focus
+
+    def on_app_blur(self, event) -> None:
+        self.focus_known = True
+
+    def on_app_focus(self, event) -> None:
+        self.focus_known = True
+
+    def should_notify(self, took: float) -> bool:
+        """Notify about a finished reply if it took a while and you're probably looking elsewhere."""
+        if not self.prefs.get("notify", True):
+            return False
+        if self.focus_known:
+            return not self.app_focus and took >= 5
+        return took >= 30  # this terminal doesn't say whether it's focused
 
     def get_css_variables(self) -> dict:
         v = super().get_css_variables()
